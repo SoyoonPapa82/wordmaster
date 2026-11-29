@@ -9,6 +9,9 @@
  * GET  ?action=questions&chapter=ID   챕터 문제
  * GET  ?action=note                   오답노트 문제 목록
  * POST {"results":[...]}              풀이 결과 저장 (Content-Type: text/plain)
+ * POST {"action":"report","pin":"..."} 부모 관리 페이지용 학습 리포트 (PIN 필요)
+ *
+ * 관리 페이지 PIN 설정: 왼쪽 ⚙ 프로젝트 설정 > 스크립트 속성 > ADMIN_PIN 추가
  */
 
 var ROOT_FOLDER_NAME = 'WordMaster';
@@ -122,6 +125,10 @@ function doGet(e) {
 function doPost(e) {
   return respond_(function () {
     var body = JSON.parse(e.postData.contents || '{}');
+    if (body.action === 'report') {
+      checkPin_(body.pin);
+      return { report: buildReport_() };
+    }
     var results = body.results || [];
     var lock = LockService.getScriptLock();
     lock.waitLock(20000);
@@ -248,6 +255,117 @@ function computeStats_() {
     }
   });
   return stats;
+}
+
+// ───────────────────────── 부모 관리 페이지 ─────────────────────────
+
+var PIN_MAX_FAILS = 5;        // 이 횟수만큼 틀리면
+var PIN_LOCK_SECONDS = 600;   // 10분 동안 잠금
+
+function checkPin_(pin) {
+  var saved = PropertiesService.getScriptProperties().getProperty('ADMIN_PIN');
+  if (!saved) throw new Error('관리자 PIN이 아직 없어요. Apps Script의 프로젝트 설정 > 스크립트 속성에 ADMIN_PIN을 추가해 주세요.');
+  var cache = CacheService.getScriptCache();
+  var fails = Number(cache.get('pin_fails') || 0);
+  if (fails >= PIN_MAX_FAILS) throw new Error('PIN을 여러 번 틀려서 10분 동안 잠겼어요.');
+  if (String(pin || '') !== String(saved)) {
+    cache.put('pin_fails', String(fails + 1), PIN_LOCK_SECONDS);
+    throw new Error('PIN이 맞지 않아요. (' + (fails + 1) + '/' + PIN_MAX_FAILS + ')');
+  }
+  cache.remove('pin_fails');
+}
+
+function buildReport_() {
+  var tz = Session.getScriptTimeZone();
+  var dayOf = function (d) { return Utilities.formatDate(new Date(d), tz, 'yyyy-MM-dd'); };
+  var today = dayOf(new Date());
+
+  var sh = resultSheet_();
+  var last = sh.getLastRow();
+  var rows = last < 2 ? [] : sh.getRange(2, 1, last - 1, RESULT_HEADERS.length).getValues();
+  rows = rows.filter(function (v) { return v[0]; });
+  rows.sort(function (a, b) { return new Date(a[0]) - new Date(b[0]); });
+
+  var days = {}, chapters = {}, questions = {};
+  var totals = { answers: 0, correct: 0, points: 0, seconds: 0 };
+
+  rows.forEach(function (v) {
+    var ok = v[8] === 'O', d = dayOf(v[0]), sec = Number(v[10]) || 0, pts = Number(v[9]) || 0;
+    totals.answers++; if (ok) totals.correct++; totals.points += pts; totals.seconds += sec;
+
+    var day = days[d] || (days[d] = { date: d, answers: 0, correct: 0, seconds: 0, points: 0 });
+    day.answers++; if (ok) day.correct++; day.seconds += sec; day.points += pts;
+
+    var cid = String(v[3]);
+    var ch = chapters[cid] || (chapters[cid] = { answers: 0, correct: 0, last: '' });
+    ch.answers++; if (ok) ch.correct++; ch.last = d;
+
+    var key = cid + '::' + v[4];
+    var q = questions[key] || (questions[key] = { chapterId: cid, chapterName: String(v[2]), question: String(v[5]), answer: String(v[7]), answers: 0, wrong: 0, lastWrong: '' });
+    q.answers++; if (!ok) { q.wrong++; q.lastWrong = d; }
+    q.chapterName = String(v[2]); q.question = String(v[5]); q.answer = String(v[7]);
+  });
+
+  // 연속 학습일 (오늘 안 했으면 어제부터)
+  var streak = 0, cursor = new Date();
+  if (!days[today]) cursor.setDate(cursor.getDate() - 1);
+  while (days[dayOf(cursor)]) { streak++; cursor.setDate(cursor.getDate() - 1); }
+
+  // 최근 14일
+  var recentDays = [];
+  for (var i = 13; i >= 0; i--) {
+    var dt = new Date(); dt.setDate(dt.getDate() - i);
+    var k = dayOf(dt);
+    recentDays.push(days[k] || { date: k, answers: 0, correct: 0, seconds: 0, points: 0 });
+  }
+
+  // 이번 주 (최근 7일)
+  var week = { answers: 0, correct: 0, seconds: 0, days: 0 };
+  recentDays.slice(7).forEach(function (d) {
+    week.answers += d.answers; week.correct += d.correct; week.seconds += d.seconds; if (d.answers) week.days++;
+  });
+
+  var chapterList = listChapters_().map(function (c) {
+    var s = chapters[c.id] || { answers: 0, correct: 0, last: '' };
+    return { id: c.id, name: c.name, count: c.count, answers: s.answers, correct: s.correct, last: s.last };
+  });
+
+  var mostWrong = Object.keys(questions).map(function (k) { return questions[k]; })
+    .filter(function (q) { return q.wrong > 0; })
+    .sort(function (a, b) { return b.wrong - a.wrong || b.lastWrong.localeCompare(a.lastWrong); })
+    .slice(0, 10);
+
+  var note = buildNote_().map(function (n) {
+    return { chapterName: n.chapterName, question: n.q.question, answer: n.q.answer, wrong: n.wrong, streak: n.streak };
+  });
+
+  var recent = rows.slice(-30).reverse().map(function (v) {
+    return {
+      time: Utilities.formatDate(new Date(v[0]), tz, 'MM/dd HH:mm'),
+      mode: String(v[1]), chapterName: String(v[2]), question: String(v[5]),
+      input: String(v[6]), answer: String(v[7]), correct: v[8] === 'O', seconds: Number(v[10]) || 0
+    };
+  });
+
+  var props = PropertiesService.getScriptProperties();
+  return {
+    generated: Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd HH:mm'),
+    today: days[today] || { date: today, answers: 0, correct: 0, seconds: 0, points: 0 },
+    week: week,
+    totals: totals,
+    streak: streak,
+    studyDays: Object.keys(days).length,
+    recentDays: recentDays,
+    chapters: chapterList,
+    mostWrong: mostWrong,
+    note: note,
+    recent: recent,
+    links: {
+      folder: 'https://drive.google.com/drive/folders/' + props.getProperty('ROOT_ID'),
+      chapters: 'https://drive.google.com/drive/folders/' + props.getProperty('CHAPTER_FOLDER_ID'),
+      results: 'https://docs.google.com/spreadsheets/d/' + props.getProperty('RESULT_ID')
+    }
+  };
 }
 
 function buildNote_() {

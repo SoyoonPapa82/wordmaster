@@ -1,6 +1,6 @@
 // 앱 파일을 휴대폰에 저장해 두어 빠르게 열리고, 인터넷이 없어도 화면이 뜨게 함
 // 앱 파일을 고치면 VERSION 숫자를 올려 주세요.
-const VERSION = 'wm-v2';
+const VERSION = 'wm-v3';
 const SHELL = [
   './',
   'index.html',
@@ -8,6 +8,9 @@ const SHELL = [
   'config.js',
   'api.js',
   'app.js',
+  'admin.html',
+  'admin.css',
+  'admin.js',
   'manifest.webmanifest',
   'icons/icon-192.png',
   'icons/icon-512.png'
